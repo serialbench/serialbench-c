@@ -29,7 +29,7 @@ jobs:
       - id: set-matrix
         run: |
           echo 'compilers=["gcc", "clang"]' >> $GITHUB_OUTPUT
-          echo 'platforms=["ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-22.04", "macos-15", "macos-26-intel", "macos-26"]' >> $GITHUB_OUTPUT
+          echo 'platforms=["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-26-intel", "macos-26"]' >> $GITHUB_OUTPUT
           echo "run-date=$(date -u +%Y-%m-%d)" >> $GITHUB_OUTPUT
 
   benchmark-windows:
