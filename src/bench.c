@@ -12,6 +12,8 @@
 #if HAVE_LEPTRIS
 #include <leptris.h>
 #include <leptris/descriptor.h>
+#include <leptris/sax/sax.h>
+#include <leptris/xquery/xquery.h>
 #endif
 #if HAVE_YEPTRIS
 #include <yeptris.h>
@@ -108,6 +110,13 @@ static double now_sec(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC,
 } while (0)
 
 static const char *XPATH_QUERIES[] = {"//user | //record", "//user[@id='101']", "//preferences/theme"};
+static const char *XQUERY_EXPRESSIONS[] = {"count(//user | //record)", "//record[@id='101']/data/field1"};
+#if HAVE_LEPTRIS
+static void leptris_sax_count_end(void *user, const char *name) {
+  (void)name;
+  (*(long *)user)++;
+}
+#endif
 /* schema fixtures are named by document shape, not by size:
    small=config, medium=users, large=dataset */
 static const char *schema_stem(const char *size) {
@@ -355,6 +364,33 @@ static void run_format(const char *fmt, const char *dir, const char *fixtures_ex
           }
         }
         leptris_document_free(d);
+      },);
+      /* xquery: the same two expressions ruby/py evaluate; compile +
+         evaluate per query per iteration */
+      g_cur_op = "xquery";
+      BENCH("leptris", "xml", sizes[s], iters[s],, {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(data, len, &st);
+        if (st == LEPTRIS_OK) {
+          for (unsigned q = 0; q < 2; q++) {
+            LeptrisXQuery xq = leptris_xquery_parse(XQUERY_EXPRESSIONS[q], strlen(XQUERY_EXPRESSIONS[q]));
+            if (xq) {
+              LeptrisXPathResult r = leptris_xquery_eval(xq, d, NULL);
+              if (r) leptris_xpath_result_free(r);
+              leptris_xquery_free(xq);
+            }
+          }
+          leptris_document_free(d);
+        }
+      },);
+      /* streaming (SAX push, no DOM): the ruby/py streaming face */
+      g_cur_op = "streaming";
+      BENCH("leptris", "xml", sizes[s], iters[s],, {
+        LeptrisSAXHandler h;
+        memset(&h, 0, sizeof h);
+        h.end_element = leptris_sax_count_end;
+        long n = 0;
+        leptris_sax_parse(data, len, &h, &n);
       },);
       g_cur_op = "parsing";
 #endif
@@ -669,6 +705,19 @@ static void run_format(const char *fmt, const char *dir, const char *fixtures_ex
         }
         leptris_document_free(d);
       },);
+      /* html xpath over the html4 document — the ruby/py query set */
+      g_cur_op = "xpath";
+      BENCH("leptris", "html", sizes[s], iters[s],, {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_html4_string(data, len, &st);
+        if (st == LEPTRIS_OK) {
+          for (unsigned q = 0; q < 3; q++) {
+            LeptrisXPathResult r = leptris_xpath_eval(d, NULL, XPATH_QUERIES[q]);
+            if (r) leptris_xpath_result_free(r);
+          }
+        }
+        leptris_document_free(d);
+      },);
       g_cur_op = "parsing";
 #endif
 #if HAVE_LIBXML2
@@ -907,6 +956,18 @@ static void run_format(const char *fmt, const char *dir, const char *fixtures_ex
         }
         if (plan) yeptris_plan_free(plan);
       }
+      /* streaming (yeptris pull cursor): every event pulled, no DOM —
+         the ruby/py streaming face */
+      g_cur_op = "streaming";
+      BENCH("yeptris", "yaml", sizes[s], iters[s],, {
+        YeptrisPullParser pull = yeptris_pull_new(data, len);
+        if (pull) {
+          long events = 0;
+          while (yeptris_pull_next(pull) != NULL) events++;
+          (void)events;
+          yeptris_pull_free(pull);
+        }
+      },);
       g_cur_op = "parsing";
 #endif
 
@@ -1119,6 +1180,26 @@ static void run_format(const char *fmt, const char *dir, const char *fixtures_ex
         }
         leptris_document_free(src);
       },);
+      /* XSLT 3.0 (transform30.xsl) through the same engine entry: the
+         stylesheet version selects the 3.0 path — ruby/py price xslt30
+         the same way */
+      BENCH("leptris", "xslt30", sizes[s], iters[s],, {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument src = leptris_parse_string(data, len, &st);
+        if (st != LEPTRIS_OK) break;
+        char xsl_path[512]; snprintf(xsl_path, sizeof xsl_path, "%s/transform30.xsl", dir);
+        size_t xl; char *xs = read_file(xsl_path, &xl);
+        if (xs) {
+          LeptrisXslt t = leptris_xslt_parse(xs, xl);
+          if (t) {
+            LeptrisDocument out = leptris_xslt_apply(t, src);
+            if (out) leptris_document_free(out);
+            leptris_xslt_free(t);
+          }
+          free(xs);
+        }
+        leptris_document_free(src);
+      },);
 #endif
 #if HAVE_LIBXSLT && HAVE_LIBXML2
       BENCH("libxslt", "xslt", sizes[s], iters[s],, {
@@ -1196,7 +1277,7 @@ int main(int argc, char **argv) {
   );
   fprintf(out, "  runtime_version: %s\n", getenv("SERIALBENCH_C_VERSION") ? getenv("SERIALBENCH_C_VERSION") : "native");
   fprintf(out, "benchmark_config:\n  name: c-full\n  formats: [xml, html, json, yaml, toml]\n  operations: [parsing");
-  fprintf(out, ", generation, xpath, validation, c14n, diff, plan, xslt]\n");
+  fprintf(out, ", generation, xpath, xquery, validation, streaming, c14n, diff, plan, xslt, xslt30]\n");
   fprintf(out, "serializers:\n");
 #if HAVE_LEPTRIS
   fprintf(out, "    - {name: leptris, format: xml, version: '%s', features: {xpath: true, html5: true, xslt: true}}\n", leptris_version());
@@ -1249,12 +1330,12 @@ int main(int argc, char **argv) {
   fprintf(out, "    - {name: yeptris, format: cbor, version: '%s', features: {}}\n", yeptris_version());
 #endif
   fputs(ser_buf, out);
-  static const char *sections[] = {"parsing", "generation", "xpath", "validation", "c14n", "diff", "plan"};
+  static const char *sections[] = {"parsing", "generation", "xpath", "xquery", "validation", "streaming", "c14n", "diff", "plan"};
   fprintf(out, "benchmark_result:\n");
   for (unsigned sec = 0; sec < sizeof(sections)/sizeof(sections[0]); sec++) {
     fprintf(out, "  %s:\n", sections[sec]);
     for (int i = 0; i < nrows; i++) {
-      if (strcmp(rows[i].fmt, "xslt") == 0) continue;
+      if (strcmp(rows[i].fmt, "xslt") == 0 || strcmp(rows[i].fmt, "xslt30") == 0) continue;
       if (strcmp(rows[i].op, sections[sec])) continue;
       fprintf(out, "    - {adapter: %s, format: %s, data_size: %s, time_per_iteration: %.9f, iterations_per_second: %.6f}\n",
               rows[i].name, rows[i].fmt, rows[i].size, rows[i].tpi, rows[i].ips);
@@ -1263,6 +1344,12 @@ int main(int argc, char **argv) {
   fprintf(out, "  xslt:\n");
   for (int i = 0; i < nrows; i++) {
     if (strcmp(rows[i].fmt, "xslt")) continue;
+    fprintf(out, "    - {adapter: %s, format: xml, data_size: %s, time_per_iteration: %.9f, iterations_per_second: %.6f}\n",
+            rows[i].name, rows[i].size, rows[i].tpi, rows[i].ips);
+  }
+  fprintf(out, "  xslt30:\n");
+  for (int i = 0; i < nrows; i++) {
+    if (strcmp(rows[i].fmt, "xslt30")) continue;
     fprintf(out, "    - {adapter: %s, format: xml, data_size: %s, time_per_iteration: %.9f, iterations_per_second: %.6f}\n",
             rows[i].name, rows[i].size, rows[i].tpi, rows[i].ips);
   }
