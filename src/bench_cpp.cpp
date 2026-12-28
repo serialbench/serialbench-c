@@ -1,9 +1,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <chrono>
 #include <functional>
 #include <string>
+#include <time.h>
 
 extern "C" const char *g_cur_op;
 extern "C" int g_check_failed;
@@ -29,8 +29,28 @@ static char *read_file_cxx(const char *path, size_t *len) {
   if (fread(b, 1, *len, f) != *len) { free(b); fclose(f); return nullptr; }
   b[*len] = 0; fclose(f); return b;
 }
+/* issue #14: process CPU time, not wall clock — preemption on a shared
+   runner never lands in a row */
 static double now_cxx() {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  struct timespec ts;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* issue #14: warmup 3, then the minimum of BENCH_REPS timed passes over
+   the iterations — the fastest pass is the least-noise estimate */
+#define BENCH_REPS 5
+template <typename F>
+static double measure_min(int iters, F work) {
+  for (int i = 0; i < 3; i++) work();
+  double best = 1e300;
+  for (int r = 0; r < BENCH_REPS; r++) {
+    double t0 = now_cxx();
+    for (int i = 0; i < iters; i++) work();
+    double el = now_cxx() - t0;
+    if (el < best) best = el;
+  }
+  return best;
 }
 
 #if HAVE_PUGIXML
@@ -54,7 +74,9 @@ struct pugi_string_writer : pugi::xml_writer {
 extern "C" void bench_cpp(const char *dir, const char *want, void (*emit)(const char *, const char *, const char *, int, double)) {
   (void)want;
   static const char *sizes[] = {"small", "medium", "large"};
-  static const int iters[] = {10, 3, 1};
+  /* issue #14: the small fixtures are sub-microsecond work — read them
+     through 1000 iterations, not 10 */
+  static const int iters[] = {1000, 3, 1};
   char path[600];
 
 #if HAVE_NLOHMANN
@@ -63,16 +85,12 @@ extern "C" void bench_cpp(const char *dir, const char *want, void (*emit)(const 
     snprintf(path, sizeof path, "%s/%s.json", dir, sizes[s]);
     size_t len; char *data = read_file_cxx(path, &len);
     if (!data) continue;
-    for (int i = 0; i < 3; i++) { auto j = nlohmann::json::parse(data, data + len); (void)j; }
-    double t0 = now_cxx();
-    for (int i = 0; i < iters[s]; i++) { auto j = nlohmann::json::parse(data, data + len); (void)j; }
-    emit("nlohmann-json", "json", sizes[s], iters[s], now_cxx() - t0);
+    emit("nlohmann-json", "json", sizes[s], iters[s],
+         measure_min(iters[s], [&] { auto j = nlohmann::json::parse(data, data + len); (void)j; }));
 
     g_cur_op = "generation";
-    for (int i = 0; i < 3; i++) { auto j = nlohmann::json::parse(data, data + len); auto s2 = j.dump(); }
-    t0 = now_cxx();
-    for (int i = 0; i < iters[s]; i++) { auto j = nlohmann::json::parse(data, data + len); auto s2 = j.dump(); }
-    emit("nlohmann-json", "json", sizes[s], iters[s], now_cxx() - t0);
+    emit("nlohmann-json", "json", sizes[s], iters[s],
+         measure_min(iters[s], [&] { auto j = nlohmann::json::parse(data, data + len); auto s2 = j.dump(); }));
     g_cur_op = "parsing";
     free(data);
   }
@@ -85,38 +103,21 @@ extern "C" void bench_cpp(const char *dir, const char *want, void (*emit)(const 
     size_t len; char *data = read_file_cxx(path, &len);
     if (!data) continue;
     char *buf = (char *)malloc(len + 1);
-    for (int i = 0; i < 3; i++) {
+    emit("rapidyaml", "yaml", sizes[s], iters[s], measure_min(iters[s], [&] {
       memcpy(buf, data, len + 1);
       ryml::Tree tree = ryml::parse_in_place(ryml::substr(buf, len));
       (void)tree;
-    }
-    double t0 = now_cxx();
-    for (int i = 0; i < iters[s]; i++) {
-      memcpy(buf, data, len + 1);
-      ryml::Tree tree = ryml::parse_in_place(ryml::substr(buf, len));
-      (void)tree;
-    }
-    emit("rapidyaml", "yaml", sizes[s], iters[s], now_cxx() - t0);
+    }));
 
     g_cur_op = "generation";
-    for (int i = 0; i < 3; i++) {
+    emit("rapidyaml", "yaml", sizes[s], iters[s], measure_min(iters[s], [&] {
       memcpy(buf, data, len + 1);
       ryml::Tree tree = ryml::parse_in_place(ryml::substr(buf, len));
       size_t cap = len * 4;
       char *ebuf = (char *)malloc(cap);
       ryml::emit_yaml(tree, ryml::substr(ebuf, cap));
       free(ebuf);
-    }
-    t0 = now_cxx();
-    for (int i = 0; i < iters[s]; i++) {
-      memcpy(buf, data, len + 1);
-      ryml::Tree tree = ryml::parse_in_place(ryml::substr(buf, len));
-      size_t cap = len * 4;
-      char *ebuf = (char *)malloc(cap);
-      ryml::emit_yaml(tree, ryml::substr(ebuf, cap));
-      free(ebuf);
-    }
-    emit("rapidyaml", "yaml", sizes[s], iters[s], now_cxx() - t0);
+    }));
     g_cur_op = "parsing";
     free(buf); free(data);
   }
@@ -130,10 +131,8 @@ extern "C" void bench_cpp(const char *dir, const char *want, void (*emit)(const 
     if (!data) continue;
     simdjson::dom::parser parser;
     simdjson::padded_string pdoc(data, len);
-    for (int i = 0; i < 3; i++) { auto e = parser.parse(pdoc).value(); (void)e; }
-    double t0 = now_cxx();
-    for (int i = 0; i < iters[s]; i++) { auto e = parser.parse(pdoc).value(); (void)e; }
-    emit("simdjson", "json", sizes[s], iters[s], now_cxx() - t0);
+    emit("simdjson", "json", sizes[s], iters[s],
+         measure_min(iters[s], [&] { auto e = parser.parse(pdoc).value(); (void)e; }));
     free(data);
   }
 #endif
@@ -149,42 +148,30 @@ extern "C" void bench_cpp(const char *dir, const char *want, void (*emit)(const 
        parsers (leptris, libxml2) on indented fixtures and skew the
        comparison; see leptris#1842 */
     const unsigned pugi_opts = pugi::parse_default | pugi::parse_ws_pcdata;
-    for (int i = 0; i < 3; i++) { pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts); }
-    double t0 = now_cxx();
-    for (int i = 0; i < iters[s]; i++) { pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts); }
-    emit("pugixml", "xml", sizes[s], iters[s], now_cxx() - t0);
+    emit("pugixml", "xml", sizes[s], iters[s],
+         measure_min(iters[s], [&] { pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts); }));
 
     g_cur_op = "generation";
     /* the sink is constructed inside the loop: a fresh string per
        iteration (alloc + free), matching the C legs' per-iteration
        leptris_document_serialize/xmlDocDumpMemory allocations */
     size_t gen_bytes = 0;
-    for (int i = 0; i < 3; i++) {
-      pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts);
-      pugi_string_writer w; doc.print(w);
-      gen_bytes += w.out.size();
-    }
-    t0 = now_cxx();
-    for (int i = 0; i < iters[s]; i++) {
+    emit("pugixml", "xml", sizes[s], iters[s], measure_min(iters[s], [&] {
       pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts);
       pugi_string_writer w;
       doc.print(w);
       gen_bytes += w.out.size();
-    }
-    emit("pugixml", "xml", sizes[s], iters[s], now_cxx() - t0);
+    }));
     /* a generation row that produced no bytes is a harness defect, not
        a fast serializer */
     if (gen_bytes == 0) g_check_failed = 1;
 
     g_cur_op = "xpath";
     static const char *qs[] = {"//user | //record", "//user[@id='101']", "//preferences/theme"};
-    for (int i = 0; i < 3; i++) { pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts); for (const char *q : qs) doc.select_nodes(q); }
-    t0 = now_cxx();
-    for (int i = 0; i < iters[s]; i++) {
+    emit("pugixml", "xml", sizes[s], iters[s], measure_min(iters[s], [&] {
       pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts);
       for (const char *q : qs) doc.select_nodes(q);
-    }
-    emit("pugixml", "xml", sizes[s], iters[s], now_cxx() - t0);
+    }));
     g_cur_op = "parsing";
     free(data);
   }
