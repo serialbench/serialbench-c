@@ -1,5 +1,7 @@
 /* json-c lives here: its typedef json_object collides with jansson's
  * json_object() function, so the two cannot share a TU. */
+/* issue #14: every row is the minimum of BENCH_REPS timed passes */
+#define BENCH_REPS 5
 #if HAVE_JSON_C
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,21 +17,28 @@ static char *read_file_x(const char *path, size_t *len) {
   if (fread(b, 1, *len, f) != *len) { free(b); fclose(f); return NULL; }
   b[*len] = 0; fclose(f); return b;
 }
-static double now_x(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
+/* issue #14: process CPU time, not wall clock */
+static double now_x(void) { struct timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
 
 void bench_jsonc(const char *dir, const char *want, void (*emit)(const char *, const char *, const char *, int, double)) {
   if (want && strcmp(want, "json")) return;
   static const char *sizes[] = {"small", "medium", "large"};
-  static const int iters[] = {10, 3, 1};
+  /* issue #14: 1000 iterations for the sub-microsecond small fixtures */
+  static const int iters[] = {1000, 3, 1};
   char path[512];
   for (int s = 0; s < 3; s++) {
     snprintf(path, sizeof path, "%s/%s.json", dir, sizes[s]);
     size_t len; char *data = read_file_x(path, &len);
     if (!data) continue;
     for (int i = 0; i < 3; i++) { struct json_object *o = json_tokener_parse(data); if (o) json_object_put(o); }
-    double t0 = now_x();
-    for (int i = 0; i < iters[s]; i++) { struct json_object *o = json_tokener_parse(data); if (o) json_object_put(o); }
-    emit("json-c", "json", sizes[s], iters[s], now_x() - t0);
+    double best = 1e300;
+    for (int r = 0; r < BENCH_REPS; r++) {
+      double t0 = now_x();
+      for (int i = 0; i < iters[s]; i++) { struct json_object *o = json_tokener_parse(data); if (o) json_object_put(o); }
+      double el = now_x() - t0;
+      if (el < best) best = el;
+    }
+    emit("json-c", "json", sizes[s], iters[s], best);
     free(data);
   }
 }
@@ -40,7 +49,7 @@ extern int g_check_failed;
 void bench_jsonc_generation(const char *dir, const char *want, void (*emit)(const char *, const char *, const char *, int, double)) {
   if (want && strcmp(want, "json")) return;
   static const char *sizes[] = {"small", "medium", "large"};
-  static const int iters[] = {10, 3, 1};
+  static const int iters[] = {1000, 3, 1};
   char path[512];
   for (int s = 0; s < 3; s++) {
     snprintf(path, sizeof path, "%s/%s.json", dir, sizes[s]);
@@ -50,13 +59,18 @@ void bench_jsonc_generation(const char *dir, const char *want, void (*emit)(cons
       struct json_object *o = json_tokener_parse(data);
       if (o) { const char *out = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN); (void)out; json_object_put(o); }
     }
-    double t0 = now_x();
-    for (int i = 0; i < iters[s]; i++) {
-      struct json_object *o = json_tokener_parse(data);
-      if (o) { const char *out = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN); (void)out; json_object_put(o); }
+    double best = 1e300;
+    for (int r = 0; r < BENCH_REPS; r++) {
+      double t0 = now_x();
+      for (int i = 0; i < iters[s]; i++) {
+        struct json_object *o = json_tokener_parse(data);
+        if (o) { const char *out = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN); (void)out; json_object_put(o); }
+      }
+      double el = now_x() - t0;
+      if (el < best) best = el;
     }
     g_cur_op = "generation";
-    emit("json-c", "json", sizes[s], iters[s], now_x() - t0);
+    emit("json-c", "json", sizes[s], iters[s], best);
     g_cur_op = "parsing";
     free(data);
   }
@@ -103,7 +117,7 @@ static char *read_file_tc(const char *path, size_t *len) {
   if (fread(b, 1, *len, f) != *len) { free(b); fclose(f); return NULL; }
   b[*len] = 0; fclose(f); return b;
 }
-static double now_tc(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
+static double now_tc(void) { struct timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
 
 static void walk_tinycbor(CborValue *it) {
   while (!cbor_value_at_end(it)) {
@@ -156,7 +170,7 @@ void bench_tinycbor_check(const char *dir) {
 void bench_tinycbor(const char *dir, const char *want, void (*emit)(const char *, const char *, const char *, int, double)) {
   if (want && strcmp(want, "cbor")) return;
   static const char *sizes[] = {"small", "medium", "large"};
-  static const int iters[] = {10, 3, 1};
+  static const int iters[] = {1000, 3, 1};
   char path[512];
   for (int s = 0; s < 3; s++) {
     snprintf(path, sizeof path, "%s/%s.cbor", dir, sizes[s]);
@@ -166,12 +180,17 @@ void bench_tinycbor(const char *dir, const char *want, void (*emit)(const char *
       CborParser parser; CborValue it;
       if (cbor_parser_init((const uint8_t *)data, len, 0, &parser, &it) == CborNoError) walk_tinycbor(&it);
     }
-    double t0 = now_tc();
-    for (int i = 0; i < iters[s]; i++) {
-      CborParser parser; CborValue it;
-      if (cbor_parser_init((const uint8_t *)data, len, 0, &parser, &it) == CborNoError) walk_tinycbor(&it);
+    double best = 1e300;
+    for (int r = 0; r < BENCH_REPS; r++) {
+      double t0 = now_tc();
+      for (int i = 0; i < iters[s]; i++) {
+        CborParser parser; CborValue it;
+        if (cbor_parser_init((const uint8_t *)data, len, 0, &parser, &it) == CborNoError) walk_tinycbor(&it);
+      }
+      double el = now_tc() - t0;
+      if (el < best) best = el;
     }
-    emit("tinycbor", "cbor", sizes[s], iters[s], now_tc() - t0);
+    emit("tinycbor", "cbor", sizes[s], iters[s], best);
     free(data);
   }
 }

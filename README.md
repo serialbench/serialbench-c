@@ -63,6 +63,23 @@ Data published before this change is not comparable for that row and is
 superseded. `check` mode asserts the contract with `GENCHECK` lines (the sink
 received non-empty output that re-parses to the same element count).
 
+## Measurement methodology
+
+Issue #14 changed how every row is timed:
+
+- **Process CPU time** — `CLOCK_PROCESS_CPUTIME_ID` in `src/bench.c`,
+  `src/bench_extra.c` and `src/bench_cpp.cpp`, not wall clock, so
+  preemption on a shared runner does not land in a row.
+- **Minimum of 5 timed passes** per row (`BENCH_REPS`), after 3 warmup
+  executions — the fastest pass is the least-noise estimate.
+- **Small fixtures run 1000 iterations** (medium 3, large 1): 10
+  iterations over sub-microsecond work was reading the clock's
+  quantization (two different small operations landed on the same
+  microsecond).
+
+Data published before this change was wall-clock, single-pass over
+10/3/1 iterations and is superseded.
+
 ## CI
 
 `.github/workflows/benchmark.yml` runs weekly: gcc/clang on

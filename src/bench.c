@@ -100,13 +100,23 @@ static char *read_file(const char *path, size_t *len) {
   if (fread(b, 1, *len, f) != *len) { free(b); fclose(f); return NULL; }
   b[*len] = 0; fclose(f); return b;
 }
-static double now_sec(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
+/* issue #14: rows are process CPU time, not wall clock — preemption on
+   a shared runner never lands in a row */
+static double now_sec(void) { struct timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
 
+/* issue #14: every row is the minimum of BENCH_REPS timed passes over
+   its iterations — the fastest pass is the least-noise estimate */
+#define BENCH_REPS 5
 #define BENCH(label, fmt, size, iters, setup_expr, work_expr, free_expr) do { \
   for (int i = 0; i < 3; i++) { setup_expr; work_expr; free_expr; } \
-  double t0 = now_sec(); \
-  for (int i = 0; i < iters; i++) { setup_expr; work_expr; free_expr; } \
-  add_row(label, fmt, size, iters, now_sec() - t0); \
+  double best = 1e300; \
+  for (int r = 0; r < BENCH_REPS; r++) { \
+    double t0 = now_sec(); \
+    for (int i = 0; i < iters; i++) { setup_expr; work_expr; free_expr; } \
+    double el = now_sec() - t0; \
+    if (el < best) best = el; \
+  } \
+  add_row(label, fmt, size, iters, best); \
 } while (0)
 
 static const char *XPATH_QUERIES[] = {"//user | //record", "//user[@id='101']", "//preferences/theme"};
@@ -320,7 +330,9 @@ void check_all(const char *dir) {
 
 static void run_format(const char *fmt, const char *dir, const char *fixtures_ext) {
   static const char *sizes[] = {"small", "medium", "large"};
-  static const int iters[] = {10, 3, 1};
+  /* issue #14: the small fixtures are sub-microsecond work — read them
+     through 1000 iterations, not 10 */
+  static const int iters[] = {1000, 3, 1};
   char path[512];
   for (int s = 0; s < 3; s++) {
     snprintf(path, sizeof path, "%s/%s.%s", dir, sizes[s], fixtures_ext);
