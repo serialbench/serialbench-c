@@ -46,6 +46,23 @@ element counts within each size — adapters must agree or the run fails:
 
 CI gates every platform on this before benchmarking.
 
+## Generation rows
+
+Every `generation` row is parse + serialize **into a real, freshly allocated
+sink** — the output bytes are produced and copied on every adapter, exactly
+what a user's serialize call does (`leptris_document_serialize` +
+`leptris_free_string`, `xmlDocDumpMemory` + `xmlFree`, and on the pugixml leg
+pugixml's documented `xml_writer`-into-`std::string` pattern, a new string per
+iteration like the C legs' allocations). A discarding/counting writer is not
+a generation row: until 2026-12 the pugixml leg ran `print()` through a
+counting no-op writer that never allocated or copied a byte, so its row was
+not like-for-like with the legs that materialize the output (CPU-time A/B on
+one host: the real sink costs pugixml ~0-5% on the small/medium fixtures and
+~15-18% on the large 4.3 MB output, whose growth copies the counter skipped).
+Data published before this change is not comparable for that row and is
+superseded. `check` mode asserts the contract with `GENCHECK` lines (the sink
+received non-empty output that re-parses to the same element count).
+
 ## CI
 
 `.github/workflows/benchmark.yml` runs weekly: gcc/clang on

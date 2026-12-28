@@ -3,6 +3,7 @@
 #include <cstring>
 #include <chrono>
 #include <functional>
+#include <string>
 
 extern "C" const char *g_cur_op;
 extern "C" int g_check_failed;
@@ -33,9 +34,20 @@ static double now_cxx() {
 }
 
 #if HAVE_PUGIXML
-struct pugi_buf_writer : pugi::xml_writer {
-  void write(const void *data, size_t size) override { n += size; (void)data; }
-  size_t n = 0;
+/* generation-row contract (README "Generation rows"): the output bytes
+   are PRODUCED into a real sink on every adapter. This is pugixml's
+   documented serialize-to-string pattern — an xml_writer appending to
+   a std::string that is freshly allocated per iteration, the same shape
+   as leptris_document_serialize + leptris_free_string and
+   xmlDocDumpMemory + xmlFree on the C legs. The previous counting
+   no-op writer ({ n += size; }) never allocated or copied a byte, so
+   the pugixml generation row was not like-for-like with the legs that
+   materialize the output. */
+struct pugi_string_writer : pugi::xml_writer {
+  std::string out;
+  void write(const void *data, size_t size) override {
+    out.append(static_cast<const char *>(data), size);
+  }
 };
 #endif
 
@@ -143,14 +155,26 @@ extern "C" void bench_cpp(const char *dir, const char *want, void (*emit)(const 
     emit("pugixml", "xml", sizes[s], iters[s], now_cxx() - t0);
 
     g_cur_op = "generation";
-    for (int i = 0; i < 3; i++) { pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts); pugi_buf_writer w; doc.print(w); }
+    /* the sink is constructed inside the loop: a fresh string per
+       iteration (alloc + free), matching the C legs' per-iteration
+       leptris_document_serialize/xmlDocDumpMemory allocations */
+    size_t gen_bytes = 0;
+    for (int i = 0; i < 3; i++) {
+      pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts);
+      pugi_string_writer w; doc.print(w);
+      gen_bytes += w.out.size();
+    }
     t0 = now_cxx();
     for (int i = 0; i < iters[s]; i++) {
       pugi::xml_document doc; doc.load_buffer(data, len, pugi_opts);
-      pugi_buf_writer w;
+      pugi_string_writer w;
       doc.print(w);
+      gen_bytes += w.out.size();
     }
     emit("pugixml", "xml", sizes[s], iters[s], now_cxx() - t0);
+    /* a generation row that produced no bytes is a harness defect, not
+       a fast serializer */
+    if (gen_bytes == 0) g_check_failed = 1;
 
     g_cur_op = "xpath";
     static const char *qs[] = {"//user | //record", "//user[@id='101']", "//preferences/theme"};
@@ -180,6 +204,23 @@ extern "C" void bench_cpp_check(const char *dir) {
     long n = r ? (long)doc.select_nodes("//*").size() : -1;
     printf("CHECK xml pugixml %s count=%ld %s\n", sizes[s], n, r && n > 0 ? "OK" : "FAIL");
     if (!r || n <= 0) g_check_failed = 1;
+    /* generation-row contract: the serialize sink must receive non-empty
+       bytes that re-parse to the same element count. GENCHECK is not a
+       CHECK line, so the cross-adapter count gate ignores it; a failure
+       still trips the "CHECK FAILED" summary. */
+    {
+      pugi_string_writer w;
+      doc.print(w);
+      long reread = -1;
+      if (!w.out.empty()) {
+        pugi::xml_document copy;
+        if (copy.load_buffer(w.out.data(), w.out.size(), pugi::parse_default | pugi::parse_ws_pcdata))
+          reread = (long)copy.select_nodes("//*").size();
+      }
+      int ok = !w.out.empty() && reread == n;
+      printf("GENCHECK xml pugixml %s bytes=%ld %s\n", sizes[s], (long)w.out.size(), ok ? "OK" : "FAIL");
+      if (!ok) g_check_failed = 1;
+    }
     free(data);
   }
 #endif
